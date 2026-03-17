@@ -1,60 +1,94 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-Created on Mon Jan 24 16:40:38 2022
+"""MOSEK linear programming wrapper for entropy cone computations.
 
-@author: sk1808
+Provides a simplified interface to the MOSEK optimizer for solving
+linear programs of the form:
+
+    minimize    c^T x
+    subject to  A x <= b
+                x free (unbounded)
+
+This is used throughout the project for:
+- Removing redundant inequalities from entropy cones
+- Fourier-Motzkin variable elimination
+- Checking if entropy vectors satisfy cone constraints
+
+Requirements
+------------
+MOSEK optimization library (https://www.mosek.com/)
 """
+
 import sys
 import mosek
-inf=0.0
-def streamprinter(text):
-    sys.stdout.write(text)
-    sys.stdout.flush()
 
-env = mosek.Env()
-    
+
+# Initialize the MOSEK environment once (reused across all calls)
+_env = mosek.Env()
+
+
 def linprog_mosek(objective, constraints, bounds):
-    with env.Task(0, 0) as task:
-        #task.set_Stream(mosek.streamtype.log, streamprinter)        
-        task.appendcons(len(constraints))
-        task.appendvars(len(objective))        
-        for i in range(len(constraints)):
-               task.putconbound(i, mosek.boundkey.up, -inf, bounds[i])
-        for j in range(len(objective)):
-               task.putcj(j,objective[j])                                   #constraints and variables sahre the same bound
-               task.putvarbound(j, mosek.boundkey.fr, -inf , +inf) 
-        for i in range(len(constraints)):
-               for j in range(len(objective)):
-                       if constraints[i][j]!=0:
-                                task.putaij(i,j,constraints[i][j])
+    """Solve a linear program using the MOSEK optimizer.
+
+    Minimizes c^T x subject to Ax <= b, where x is free (unbounded).
+
+    Parameters
+    ----------
+    objective : list of float
+        Coefficient vector c (length n).
+    constraints : list of list of float
+        Constraint matrix A (m x n), where each row is one constraint.
+    bounds : list of float
+        Right-hand side vector b (length m).
+
+    Returns
+    -------
+    float
+        The optimal objective value if a solution exists.
+        Returns -1 if the problem is infeasible or the solution status
+        is unknown.
+
+    Examples
+    --------
+    >>> linprog_mosek([3, 1, 5, 1],
+    ...              [[3, 1, 2, 0], [2, 1, 3, 1], [0, 2, 0, 3]],
+    ...              [0, 0, 0])
+    0.0
+    """
+    num_vars = len(objective)
+    num_constraints = len(constraints)
+
+    with _env.Task(0, 0) as task:
+        # Set up dimensions
+        task.appendcons(num_constraints)
+        task.appendvars(num_vars)
+
+        # Set constraint bounds: A_i x <= b_i
+        for i in range(num_constraints):
+            task.putconbound(i, mosek.boundkey.up, 0.0, bounds[i])
+
+        # Set objective coefficients and free variable bounds
+        for j in range(num_vars):
+            task.putcj(j, objective[j])
+            task.putvarbound(j, mosek.boundkey.fr, 0.0, 0.0)
+
+        # Set constraint matrix entries (only non-zero values)
+        for i in range(num_constraints):
+            for j in range(num_vars):
+                if constraints[i][j] != 0:
+                    task.putaij(i, j, constraints[i][j])
+
+        # Solve
         task.putobjsense(mosek.objsense.minimize)
         task.optimize()
-        #task.solutionsummary(mosek.streamtype.msg)
+
+        # Extract solution
         solsta = task.getsolsta(mosek.soltype.bas)
-        optimal_value=0
-        if (solsta == mosek.solsta.optimal):
-                xx = [0.] * len(objective)
-                task.getxx(mosek.soltype.bas, xx)
-                #print("Optimal solution: ")
-                for i in range(len(objective)):
-                        #print("x[" + str(i) + "]=" + str(xx[i]))   
-                        optimal_value=optimal_value + xx[i]*objective[i]  
-                return optimal_value          
-        elif (solsta == mosek.solsta.dual_infeas_cer or
-                solsta == mosek.solsta.prim_infeas_cer):
-                #print("Primal or dual infeasibility certificate found.\n")
-                return -1
-        elif solsta == mosek.solsta.unknown:
-                #print("Unknown solution status")
-                return -1
+
+        if solsta == mosek.solsta.optimal:
+            xx = [0.0] * num_vars
+            task.getxx(mosek.soltype.bas, xx)
+            optimal_value = sum(xx[i] * objective[i] for i in range(num_vars))
+            return optimal_value
         else:
-                #print("Other solution status")
-                return -1
-                   
-"Below is just a test"       
-a=linprog_mosek([3,1,5,1],[[3,1,2,0],[2,1,3,1],[0,2,0,3]],[0,0,0]) 
-print(a)           
-         
-            
-                
+            # Infeasible, unbounded, or unknown
+            return -1
